@@ -1,3 +1,4 @@
+# src/models/schemas.py
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
 from datetime import datetime
@@ -6,15 +7,15 @@ from datetime import datetime
 
 class ChatHistoryItem(BaseModel):
     """Model for a single item in the chat history."""
-    role: str  # "user" or "model"
+    role: str
     text: str
 
 class QueryRequest(BaseModel):
     """Request model for the query endpoint."""
     query: str
     top_k: Optional[int] = 5
-    threshold: Optional[float] = 0.1 # Default to a lower threshold
-    history: Optional[List[ChatHistoryItem]] = []
+    threshold: Optional[float] = None
+    history: List[ChatHistoryItem] = [] # History is received
 
 # --- Response Models ---
 
@@ -31,15 +32,18 @@ class RetrievedDocument(BaseModel):
     id: str
     content: str
     metadata: SourceMetadata
-    similarity: float # This is the original dense embedding similarity
-    rerank_score: Optional[float] = None # <-- ADDED: The new, more accurate score
+    similarity: float
+    rerank_score: Optional[float] = None # Add rerank_score
 
 class QueryResponse(BaseModel):
     """Response model for the query endpoint."""
     query: str
     answer: str
     sources: List[RetrievedDocument]
-    history: List[ChatHistoryItem] # Pass the history back
+    # --- THIS IS THE FIX ---
+    # History is now optional in the response, as the frontend already has it.
+    history: Optional[List[ChatHistoryItem]] = None
+    # --- END OF FIX ---
 
 class DocumentInfo(BaseModel):
     """Model for information about a processed document."""

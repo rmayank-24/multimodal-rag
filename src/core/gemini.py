@@ -4,10 +4,47 @@ from typing import List, Dict, Any, Optional
 from pathlib import Path
 import PIL.Image
 from src.core.config import settings
-# --- ##### NEW: Import ChatHistoryItem ##### ---
-from src.models.schemas import ChatHistoryItem
+import time # Import time for retries
 
 logger = logging.getLogger(__name__)
+
+# Helper function for retries
+def generate_with_retry(model, prompt, max_retries=3, initial_delay=2):
+    """Attempts to generate content with exponential backoff."""
+    delay = initial_delay
+    for attempt in range(max_retries):
+        try:
+            response = model.generate_content(prompt)
+            
+            if not response.candidates:
+                 logger.warning(f"Gemini returned no candidates. Finish Reason: {response.prompt_feedback.block_reason}")
+                 return None
+            
+            candidate = response.candidates[0]
+            if candidate.finish_reason.name != "STOP":
+                 logger.warning(f"Gemini generation stopped for a non-STOP reason: {candidate.finish_reason.name}")
+                 if candidate.finish_reason.name == "SAFETY":
+                     return "Response blocked due to safety settings."
+                 return None
+            
+            if not candidate.content.parts or not candidate.content.parts[0].text:
+                 logger.warning("Gemini returned an empty response part.")
+                 return None
+
+            return candidate.content.parts[0].text
+        
+        except Exception as e:
+            logger.error(f"Gemini API error (Attempt {attempt + 1}/{max_retries}): {e}")
+            if "500 An internal error" in str(e) and attempt < max_retries - 1:
+                logger.warning(f"Retrying in {delay} seconds...")
+                time.sleep(delay)
+                delay *= 2
+            else:
+                raise e
+    
+    logger.error("Failed to generate content after all retries.")
+    return None
+
 
 class GeminiLLM:
     """Handles interactions with the Google Gemini API."""
@@ -27,74 +64,47 @@ class GeminiLLM:
             logger.error(f"Failed to initialize Gemini LLM: {e}")
             self.model = None
 
-    # --- ##### UPDATED: Method signature now accepts history ##### ---
-    def generate_answer(
-        self, 
-        query: str, 
-        context: List[Dict[str, Any]],
-        history: Optional[List[ChatHistoryItem]] = None
-    ) -> str:
+    def generate_answer(self, query: str, context: List[Dict[str, Any]], history: List[Dict[str, Any]]) -> str:
         """
         Generates an answer to a query based on the provided context and history.
-        
-        Args:
-            query: The user's query.
-            context: A list of retrieved documents.
-            history: A list of previous user/model messages.
-            
-        Returns:
-            The generated answer as a string.
         """
         if not self.model:
             logger.warning("Gemini model is not initialized. Cannot generate answer.")
             return "The LLM is not configured to generate an answer."
 
-        if not context and not history:
-            return "I could not find any relevant information to answer your question."
-        
         if not context:
-            logger.warning("No context provided, but history exists. Answering based on history only.")
-            context_text = "No new context found. Answer based on the conversation history."
-        else:
-            context_text = "\n\n".join([
-                f"Source: {doc['metadata']['source']} (Page: {doc['metadata'].get('page_number', 'N/A')}, Similarity: {doc['similarity']:.4f})\n"
-                f"Content: {doc['content']}"
-                for doc in context
-            ])
+            return "I could not find any relevant information to answer your question."
 
-        # --- ##### NEW: Build formatted history string ##### ---
-        history_text = ""
-        if history:
-            for item in history:
-                # Make role title case (e.g., "user" -> "User")
-                history_text += f"{item.role.title()}: {item.content}\n"
-            history_text += "\n---\n\n"
-        # --- ##### END OF NEW CODE ##### ---
+        # Format context
+        context_text = "\n\n".join([
+            f"Source: {doc['metadata']['source']} (Page: {doc['metadata'].get('page_number', 'N/A')}, Rerank Score: {doc.get('rerank_score', 'N/A'):.4f})\n"
+            f"Content: {doc['content']}"
+            for doc in context
+        ])
+        
+        # --- THIS IS THE FIX ---
+        # Use dot notation (item.role, item.text) for Pydantic objects
+        history_text = "\n".join([f"{item.role}: {item.text}" for item in history])
+        # --- END OF FIX ---
 
-
-        # --- ##### UPDATED: New prompt includes history ##### ---
         prompt = f"""
-        You are an expert Q&A assistant. Your task is to answer the user's question based on the provided conversation history and the new context.
+        You are an expert Q&A assistant. Your task is to answer the user's question based *only* on the provided context and conversation history.
 
-        IMPORTANT: The context is from a mix of sources, including digital text and text extracted from scanned documents via OCR. This OCR text may be fragmented, contain errors (e.g., "Markcting" instead of "Marketing"), or be split awkwardly across different chunks.
+        IMPORTANT: The context is from a mix of sources, including digital text and text extracted from scanned documents via OCR. This OCR text may be fragmented or contain errors (e.g., "Markcting" instead of "Marketing").
 
         Follow these instructions:
-        1.  First, review the 'Conversation History' (if any) to understand the follow-up question.
-        2.  Then, find the answer in the new 'Context' snippets.
-        3.  **Synthesize and logically connect** fragmented information. For example, if one snippet contains a heading like "V. LITERATURE REVIEW" and the next snippet contains the text for that section, you must connect them to answer a question about the "literature review".
-        4.  **Correct obvious OCR mistakes** (e.g., "Ma-kelirg" should be "Marketing").
-        5.  For questions asking "what are" or "list", be comprehensive and extract ALL relevant items, even if they are spread across multiple context snippets.
-        6.  Base your answer *only* on the provided history and context. Do not add external knowledge.
-        7.  If the context is relevant but does not contain a direct answer to the question, state that you could not find the specific answer in the provided documents.
-        8.  If the context is not relevant at all, simply state: "I could not find the answer in the provided documents."
+        1.  Carefully read the question, the history, and all provided context snippets.
+        2.  **Synthesize and logically connect** fragmented information from the context.
+        3.  **Correct obvious OCR mistakes** (e.g., "Ma-kelirg" should be "Marketing").
+        4.  Base your answer *only* on the context and history. Do not add external knowledge.
+        5.  If the context is relevant but does not contain a direct answer, state that.
+        6.  If the context is not relevant at all, state: "I could not find the answer in the provided documents."
 
-        Conversation History:
         ---
+        CONVERSATION HISTORY:
         {history_text}
         ---
-
-        Context:
-        ---
+        CONTEXT:
         {context_text}
         ---
 
@@ -102,82 +112,60 @@ class GeminiLLM:
 
         Answer (be comprehensive, synthesize fragmented text, and correct OCR errors):
         """
-        # --- ##### END OF NEW PROMPT ##### ---
         
-        logger.debug(f"Sending follow prompt to Gemini:\n{prompt}")
+        logger.debug(f"Sending follow prompt to Gemini...")
 
         try:
-            response = self.model.generate_content(prompt)
-            # Add a check for empty or invalid response from Gemini
-            if not response.text or response.text.strip() == "":
-                logger.warning("Gemini returned an empty response.")
-                return "The LLM generated an empty response."
-            return response.text
+            response_text = generate_with_retry(self.model, prompt)
+            
+            if response_text is None:
+                logger.warning("Gemini returned an empty or failed response.")
+                return "The LLM generated an empty response or failed after retries."
+            
+            return response_text
+        
         except Exception as e:
             logger.error(f"Error generating answer from Gemini: {e}")
             return "An error occurred while generating the answer."
 
-    def analyze_image_with_vision(self, image_path: str, query: str, timeout: int = 30) -> Optional[str]:
+    def analyze_image_with_vision(self, image_path: str, query: str) -> Optional[str]:
         """
         Use Gemini Vision API to directly analyze an image and answer a query.
-        This bypasses OCR and is more accurate for complex images.
-        
-        Args:
-            image_path: Path to the image file
-            query: The user's query about the image
-            timeout: Timeout in seconds (default: 30)
-            
-        Returns:
-            The generated answer as a string, or None if error/timeout
         """
         if not self.model:
             logger.warning("Gemini model is not initialized. Cannot analyze image.")
             return None
         
         try:
-            # Load the image
             img = PIL.Image.open(image_path)
             
-            # Create a prompt for vision analysis
-            prompt = f"""
-            Analyze this image carefully and answer the following question: {query}
-            
-            Important instructions:
-            - If the question asks to list items (e.g., "what are", "list", "types of"), extract ALL items visible in the image
-            - Be comprehensive and thorough
-            - Read all text clearly visible in the image
-            - For lists or categories, make sure to include every item you can see
-            
-            Question: {query}
-            
-            Answer:
-            """
-            
-            # Use Gemini Vision to analyze the image with timeout
-            # Note: Gemini API doesn't have built-in timeout, but we can configure generation_config
-            try:
-                response = self.model.generate_content(
-                    [prompt, img],
-                    generation_config=genai.types.GenerationConfig(
-                        max_output_tokens=1024,  # Limit output to speed up
-                        temperature=0.1  # Lower temperature for more focused responses
-                    )
-                )
+            prompt_parts = [
+                f"""
+                Analyze this image carefully and answer the following question: {query}
                 
-                if not response.text or response.text.strip() == "":
-                    logger.warning("Gemini Vision returned an empty response.")
-                    return None
+                Important instructions:
+                - If the question asks to list items (e.g., "what are", "list", "types of"), extract ALL items visible in the image.
+                - Be comprehensive and thorough. Read all text clearly visible in the image.
+                - For lists or categories, make sure to include every item you can see.
                 
-                logger.info(f"Successfully analyzed image {image_path} with Gemini Vision")
-                return response.text.strip()
+                Question: {query}
                 
-            except Exception as api_error:
-                logger.error(f"Gemini Vision API error: {api_error}")
+                Answer:
+                """,
+                img
+            ]
+            
+            logger.info(f"Analyzing image {image_path} with Gemini Vision...")
+            
+            response_text = generate_with_retry(self.model, prompt_parts)
+            
+            if response_text is None:
+                logger.warning(f"Gemini Vision returned an empty or failed response for {image_path}.")
                 return None
             
-        except TimeoutError:
-            logger.warning(f"Gemini Vision timeout after {timeout}s for image {image_path}")
-            return None
+            logger.info(f"Successfully analyzed image {image_path} with Gemini Vision")
+            return response_text.strip()
+
         except Exception as e:
             logger.error(f"Error analyzing image with Gemini Vision: {e}", exc_info=True)
             return None

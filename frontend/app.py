@@ -1,155 +1,152 @@
-# frontend/app.py
 import streamlit as st
 import httpx
 import os
+from typing import List, Dict, Any
 
 # --- Configuration ---
 API_BASE_URL = "http://127.0.0.1:8000"
 
-st.set_page_config(page_title="Multimodal RAG System", layout="wide") # Use wide layout
-st.markdown("""
-# Multimodal RAG System 
-Load a document and ask questions about it.
-""")
+st.set_page_config(page_title="Multimodal RAG System", layout="wide")
 
-# --- Initialize session state for history ---
+# --- (FIX) Removed the buggy st.Model class ---
+
+# --- Initialize Session State ---
 if "history" not in st.session_state:
-    st.session_state.history = []
-if "current_answer" not in st.session_state:
-    st.session_state.current_answer = None
-if "current_sources" not in st.session_state:
-    st.session_state.current_sources = []
+    # (FIX) Use a standard list of dictionaries
+    st.session_state.history: List[Dict[str, str]] = []
+if "query_input" not in st.session_state:
+    st.session_state.query_input: str = ""
+if "sources" not in st.session_state:
+    st.session_state.sources: List[Dict[str, Any]] = []
 
-# --- Sidebar for Chat History (UPDATED) ---
+# --- Helper function to clear query ---
+def clear_query():
+    st.session_state.query_input = ""
+
+# --- Sidebar for Chat History ---
 with st.sidebar:
-    st.header("Previous Queries")
+    st.title("Chat History")
+    
     if st.button("Clear History"):
         st.session_state.history = []
-        st.session_state.current_answer = None
-        st.session_state.current_sources = []
+        st.session_state.sources = []
+        clear_query()
         st.rerun()
-    
-    # --- ##### FIX 1: Get all but the last two items (the current Q&A) ##### ---
-    history_to_display = st.session_state.history
 
-    if not history_to_display:
-        st.write("No previous queries.")
-    else:
-        # --- ##### FIX 2: Iterate in pairs (Q&A) using st.expander ##### ---
-        # Iterate backwards to show newest first
-        for i in range(len(history_to_display) - 2, -1, -2):
-            user_item = history_to_display[i]
-            model_item = history_to_display[i+1]
-            
-            # Use expander, show only user query as title (truncated)
-            with st.expander(f"{user_item['content'][:75]}"):
-                # Inside expander, use chat_message for nice formatting
-                with st.chat_message("user"):
-                    st.write(user_item["content"])
-                with st.chat_message("model"):
-                    st.write(model_item["content"])
+    # Display history from newest to oldest
+    # --- (FIX) Use 'text' key instead of 'content' ---
+    for item in reversed(st.session_state.history):
+        with st.expander(f"{item['role'].capitalize()}: {item['text'][:50]}..."):
+            st.markdown(item["text"])
 
-# --- Main content area ---
-def main():
-    st.title("Multimodal RAG System")
-    
-    st.header("Upload a Document")
-    uploaded_file = st.file_uploader("Choose a file", type=["txt", "pdf", "jpg", "jpeg", "png", "py"])
+# --- Main Page ---
+st.title("Multimodal RAG System")
+st.markdown("Upload documents (text, PDF, images) and ask questions.")
+
+# --- Upload Section ---
+with st.expander("Upload a Document", expanded=True):
+    uploaded_file = st.file_uploader(
+        "Choose a file", 
+        type=["txt", "pdf", "jpg", "jpeg", "png", "py"],
+        key="file_uploader"
+    )
     
     if uploaded_file is not None:
         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
         
-        with st.spinner("Processing... This may take a minute for large PDFs with many images."):
+        with st.spinner("Processing... This may take a minute for large files."):
             try:
                 with httpx.Client(timeout=120.0) as client:
                     response = client.post(f"{API_BASE_URL}/documents/upload", files=files)
                 
                 if response.status_code == 200:
                     result = response.json()
-                    st.success(f"✅ Uploaded: {result['source']}")
+                    st.success(f"✅ Uploaded & Processed: {result['source']}")
                 else:
                     st.error(f"Upload failed. Server said: {response.text}")
             
-            except httpx.ConnectError as e:
+            except httpx.ConnectError:
                 st.error(f"Connection Error: Could not connect to API at {API_BASE_URL}. Is the backend running?")
             except Exception as e:
                 st.error(f"An unknown error occurred: {e}")
 
-    st.divider()
+st.divider()
 
-    st.header("Ask a Question")
-    query = st.text_area("Enter your question...", height=100, placeholder="What is Deep Learning?", key="query_input")
+# --- Query Section ---
+st.header("Ask a Question")
+
+# Sliders for retrieval parameters
+col1, col2 = st.columns(2)
+with col1:
+    top_k = st.slider("Top K Results", min_value=1, max_value=10, value=5,
+                      help="Number of document chunks to retrieve.")
+with col2:
+    threshold = st.slider("Similarity Threshold", min_value=0.0, max_value=1.0, value=0.2,
+                          help="Minimum similarity for a chunk to be considered.")
+
+# Use a form to group the text_area and button.
+with st.form(key="query_form"):
+    query = st.text_area(
+        "Enter your question...", 
+        key="query_input", 
+        height=100, 
+        placeholder="What is ML? / Explain the chart in 'image.png'"
+    )
     
-    col1, col2 = st.columns(2)
-    with col1:
-        top_k = st.slider("Top K Sources", min_value=1, max_value=10, value=5,
-                            help="The maximum number of sources to retrieve.")
-    with col2:
-        threshold = st.slider("Similarity Threshold", min_value=0.0, max_value=1.0, value=0.2, step=0.05,
-                              help="The minimum similarity score for a source to be considered relevant. Lower this if you get 'no results'.")
+    ask_button = st.form_submit_button("Ask")
 
-    ask_button = st.button("Ask")
+if ask_button and query:
+    with st.spinner("Thinking... (This may take a moment for Vision API calls)"):
+        try:
+            # Prepare request
+            history_payload = [item for item in st.session_state.history]
+            request_data = {
+                "query": query,
+                "top_k": top_k,
+                "threshold": threshold,
+                "history": history_payload
+            }
 
-    if ask_button:
-        if not query.strip():
-            st.warning("Please enter a question.")
-        else:
-            with st.spinner("Thinking..."):
-                try:
-                    # --- Get history and build payload ---
-                    # We send the *entire* history for context
-                    history_payload = st.session_state.history
-                    
-                    payload = {
-                        "query": query,
-                        "top_k": top_k,
-                        "threshold": threshold,
-                        "history": history_payload
-                    }
-                    
-                    with httpx.Client(timeout=60.0) as client:
-                        response = client.post(f"{API_BASE_URL}/query/", json=payload)
-                    
-                    if response.status_code == 200:
-                        result = response.json()
-                        answer = result['answer']
-                        sources = result['sources']
+            with httpx.Client(timeout=60.0) as client:
+                response = client.post(f"{API_BASE_URL}/query/", json=request_data)
+            
+            if response.status_code == 200:
+                result = response.json()
+                
+                # Add to history
+                # --- (FIX) Use 'text' key instead of 'content' ---
+                st.session_state.history.append({"role": "user", "text": query})
+                st.session_state.history.append({"role": "model", "text": result['answer']})
+                # (FIX) Also store the sources
+                st.session_state.sources = result.get("sources", [])
+                
+                # Force a rerun to clear the input box and update UI
+                st.rerun()
 
-                        # --- Update session state history ---
-                        st.session_state.history.append({"role": "user", "content": query})
-                        st.session_state.history.append({"role": "model", "content": answer})
-                        
-                        # --- Store *current* answer separately for display ---
-                        st.session_state.current_answer = answer
-                        st.session_state.current_sources = sources
-                        
-                        # Rerun to update sidebar and clear main area
-                        st.rerun()
-                        
-                    else:
-                        st.error(f"Query failed. Server said: {response.text}")
+            else:
+                st.error(f"Query failed. Server said: {response.text}")
 
-                except httpx.ConnectError as e:
-                    st.error(f"Connection Error: Could not connect to API at {API_BASE_URL}. Is the backend running?")
-                except Exception as e:
-                    st.error(f"An unknown error occurred: {e}")
+        except httpx.ConnectError:
+            st.error(f"Connection Error: Could not connect to API at {API_BASE_URL}. Is the backend running?")
+        except Exception as e:
+            st.error(f"An unknown error occurred: {e}")
 
-    # --- ##### NEW: Display logic for current answer ##### ---
-    # This section now displays the *last* answer from session state
-    if st.session_state.current_answer:
+# --- Display Current Answer & Sources ---
+# This block is now separate from the button logic.
+if st.session_state.history:
+    last_item = st.session_state.history[-1]
+    if last_item["role"] == "model":
         st.subheader("Answer")
-        st.write(st.session_state.current_answer)
+        # --- (FIX) Use 'text' key instead of 'content' ---
+        st.markdown(last_item["text"])
         
+        # (FIX) Display sources from session state
         st.subheader("Sources")
-        if st.session_state.current_sources:
-            for source in st.session_state.current_sources:
-                st.write(f"**Source:** {source['metadata']['source']} (Page {source['metadata'].get('page_number', 'N/A')})")
-                st.write(f"**Similarity:** {source['similarity']:.4f}")
-                st.write(f"**Content:** {source['content'][:200]}...")
-                st.write("---")
+        if st.session_state.sources:
+            for source in st.session_state.sources:
+                with st.expander(f"Source: {source['metadata']['source']} (Page: {source['metadata'].get('page_number', 'N/A')}) | Score: {source.get('rerank_score', 0.0):.4f}"):
+                    st.markdown(f"**Content:** {source['content'][:250]}...")
+                    st.json(source['metadata'])
         else:
-            st.write("No sources found.")
-
-if __name__ == "__main__":
-    main()
+            st.write("No sources found for this answer.")
 
